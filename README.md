@@ -26,6 +26,41 @@ Version **0.2.x alpha** does not try to behave like Dropbox.
 
 If local and remote histories diverge, the plugin stops and asks the user to choose a recovery path. Local working-tree edits do not block unrelated GitHub updates: Pull updates non-conflicting paths and preserves local-only edits. If the **same path** changed on both sides, **automatic Pull stops before advancing the local branch**, leaving the local file untouched and Push blocked until a manual Pull resolves the conflict.
 
+## Local Carmina catalog (opt-in)
+
+Run **Open local Carmina catalog (device sorting)** from the command palette or use
+**Local Carmina catalog → Open** in the plugin settings. The original
+`90_Индексы/Каталог Carmina.base` remains tracked and canonical. The plugin creates
+`90_Индексы/Каталог Carmina — локальный.base` on this device only. Open the latter
+to change sort order (including multi-column sorting). The local copy and its sort
+survive restarts. After successful Pull/Push the plugin takes the latest canonical
+structure from local Git HEAD and carries each valid overridden sort forward by
+view name/type. New or renamed views use their canonical defaults; removed sort
+properties fall back to canonical defaults with a notice.
+
+This is deliberately **sort only**. Do not change filters, formula definitions,
+column layout, or view definitions in the local copy. To share structural changes,
+edit the original Base. An unexpected structural edit of the local copy is
+preserved and reported instead of overwritten. If restarting with an edited local
+copy, copy it outside the vault before removing it and reopening the local catalog
+to reset to the canonical defaults.
+
+First use with an already modified original: close the original Base tab first.
+If only sorting and semantic YAML formatting changed, the command asks explicitly to
+move that sorting to the new local copy, then restores the original byte-for-byte
+from Git HEAD **after** saving the local copy and verifying that neither working file
+nor staging changed. Structural or staged edits are not migrated. If migration is
+interrupted after saving the local copy, the original is retained; verify the local
+sort and use normal manual Pull reconciliation for the original.
+
+The local path is reserved and excluded in both profiles, including the staged and
+outgoing tree guards. An exact rule in this device's `.git/info/exclude` also keeps
+the untracked file out of ordinary native Git/GitHub Desktop staging. A remote or
+staged file at the reserved path blocks projection rather than being overwritten.
+No auto-push, forced sync, corpus changes, or dependency on Node filesystem APIs.
+This feature applies only to `timurspace/carmina-et-sententiae` main. Device UI
+acceptance must be verified separately from offline Git regression tests.
+
 ## Carmina Mobile Profile
 
 Carmina Git Sync is designed for both a full repository checkout and reduced mobile working copies.

@@ -1,3 +1,5 @@
+import { LOCAL_CATALOG } from "./local-catalog";
+
 export type SyncProfile = "full" | "carmina-mobile";
 
 export const CARMINA_MOBILE_PATHS = [
@@ -30,6 +32,8 @@ export const SYNC_PROFILES: SyncProfileDefinition[] = [
 ];
 
 export function pathMatchesProfile(path: string, profile: SyncProfile): boolean {
+  // Reserved device-only projection, also excluded in the full profile.
+  if (path === LOCAL_CATALOG || path.startsWith(LOCAL_CATALOG + "/")) return false;
   if (profile === "full") return true;
 
   return CARMINA_MOBILE_PATHS.some((pattern) => {

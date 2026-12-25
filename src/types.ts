@@ -16,6 +16,8 @@ export interface PluginSettings {
   lastOperationMessage: string;
   lastOperationLog: string[];
   commitMessageTemplate: string;
+  /** Last canonical Bases source used on this device; empty until opt-in. */
+  localCatalogSource: string;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -38,6 +40,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   lastOperationMessage: "",
   lastOperationLog: [],
   commitMessageTemplate: "obsidian: {{datetime}}",
+  localCatalogSource: "",
 };
 
 export interface DeviceFlowResponse {

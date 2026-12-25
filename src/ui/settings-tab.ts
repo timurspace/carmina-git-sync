@@ -58,6 +58,13 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
         })
       );
 
+    new Setting(containerEl)
+      .setName("Local Carmina catalog")
+      .setDesc("Open a device-only Base. Sorting stays local; GitHub structure updates on successful sync.")
+      .addButton((button) => button.setButtonText("Open").onClick(async () => {
+        await this.plugin.openLocalCatalog();
+      }));
+
     // Native <progress> without a value means "working, unknown duration".
     // Avoid inventing a percentage for Git operations whose durations vary.
     const progressPanel = containerEl.createDiv({ cls: "carmina-sync-progress" });

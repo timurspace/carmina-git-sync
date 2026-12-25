@@ -4,6 +4,9 @@ import { createFsAdapter } from "./fs-adapter";
 import { GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME } from "../constants";
 import { GitOperationResult, PullConflictPolicy } from "../types";
 import { pathMatchesProfile, SyncProfile } from "./profiles";
+import { CANONICAL_CATALOG, LOCAL_CATALOG } from "./local-catalog";
+
+export type CatalogSnapshot = { head: string; canonical: string; working: string; staged: boolean };
 
 type Relation = "equal" | "behind" | "ahead" | "diverged";
 
@@ -1154,6 +1157,81 @@ export class GitSync {
       log(`adopt failed: ${message}`);
       return this.result(false, false, "Could not adopt GitHub as canonical.", logs, message);
     }
+  }
+
+  /** Inspect the canonical Base and reserved local path without modifying Git. */
+  async catalogSnapshot(): Promise<CatalogSnapshot> {
+    if (this.repoOwner.toLowerCase() !== "timurspace" ||
+        this.repoName.toLowerCase() !== "carmina-et-sententiae" || this.branch !== "main") {
+      throw new Error("Local catalog is available only for the Carmina canonical main branch.");
+    }
+    const head = await git.resolveRef({ fs: this.fs, dir: this.dir, ref: this.branch });
+    const [entries, blob, working] = await Promise.all([
+      git.walk({
+        fs: this.fs, dir: this.dir,
+        trees: [git.TREE({ ref: head }), git.STAGE()],
+        map: async (path, [committed, staged]) => {
+          if (path === "." || CANONICAL_CATALOG.startsWith(path + "/") ||
+              LOCAL_CATALOG.startsWith(path + "/")) return;
+          if (path === LOCAL_CATALOG) return { kind: "reserved", present: !!(committed || staged) };
+          if (path !== CANONICAL_CATALOG) return null;
+          const [headOid, stageOid, headMode, stageMode] = await Promise.all([
+            committed?.oid(), staged?.oid(), committed?.mode(), staged?.mode(),
+          ]);
+          return { kind: "canonical", headOid, stageOid, headMode, stageMode };
+        },
+      }),
+      git.readBlob({ fs: this.fs, dir: this.dir, oid: head, filepath: CANONICAL_CATALOG }),
+      this.fs.promises.readFile(this.workingPath(CANONICAL_CATALOG), "utf8"),
+    ]);
+    const rows = entries.filter(Boolean) as Array<{
+      kind: string; present?: boolean; headOid?: string; stageOid?: string;
+      headMode?: number; stageMode?: number;
+    }>;
+    if (rows.some(row => row.kind === "reserved" && row.present)) {
+      throw new Error("Local catalog path is tracked or staged. No file was overwritten.");
+    }
+    const row = rows.find(r => r.kind === "canonical");
+    if (!row?.headOid || (row.headMode !== 0o100644 && row.headMode !== 0o100755)) {
+      throw new Error("Canonical catalog is not a tracked regular file at HEAD.");
+    }
+    return { head, canonical: Buffer.from(blob.blob).toString("utf8"), working: String(working),
+      staged: row.stageOid !== row.headOid || row.stageMode !== row.headMode };
+
+  }
+
+  /** Exclude only the generated local path for native Git/GitHub Desktop too.
+   * Carmina Git Sync independently enforces the reserved path at the Git-tree boundary.
+   */
+  async ensureCatalogIgnored(): Promise<void> {
+    const path = this.workingPath(".git/info/exclude");
+    const rule = "/" + LOCAL_CATALOG;
+    await this.fs.promises.mkdir(this.workingPath(".git/info"));
+    let current = "";
+    let exists = true;
+    try { await this.fs.promises.stat(path); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      exists = false;
+    }
+    if (exists) current = String(await this.fs.promises.readFile(path, "utf8"));
+    if (current.replace(/\s+$/, "").split(/\r?\n/).pop() === rule) return;
+    await this.fs.promises.writeFile(path, current + (current && !current.endsWith("\n") ? "\n" : "") + rule + "\n");
+  }
+
+  /** Restore byte-exact HEAD only AFTER the caller saved a local copy and the user
+   * approved migration; recheck both Git and working file to avoid lost changes.
+   * The index and branch are never changed here.
+   */
+  async restoreMigratedCatalog(expected: CatalogSnapshot, savedLocal: string): Promise<void> {
+    const now = await this.catalogSnapshot();
+    if (now.staged || expected.staged || now.head !== expected.head ||
+        now.canonical !== expected.canonical || now.working !== expected.working) {
+      throw new Error("Original catalog or Git changed during migration; original was preserved.");
+    }
+    const saved = await this.fs.promises.readFile(this.workingPath(LOCAL_CATALOG), "utf8");
+    if (String(saved) !== savedLocal) throw new Error("Local catalog changed before migration; original was preserved.");
+    await this.fs.promises.writeFile(this.workingPath(CANONICAL_CATALOG), now.canonical);
   }
 
   private async blobOidAt(oid: string, filepath: string): Promise<string | null> {

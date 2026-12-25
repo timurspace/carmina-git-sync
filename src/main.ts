@@ -1,9 +1,10 @@
-import { Modal, Notice, Plugin } from "obsidian";
+import { Modal, Notice, Plugin, TFile, FileView, parseYaml, stringifyYaml } from "obsidian";
 import { DEFAULT_SETTINGS, GitOperationResult, PluginSettings, SyncStatus } from "./types";
 import { MultiSyncSettingsTab } from "./ui/settings-tab";
 import { StatusBarItem } from "./ui/status-bar";
 import { GitSync } from "./sync/git-sync";
 import { repoExists } from "./github/api";
+import { CANONICAL_CATALOG, LOCAL_CATALOG, projectCatalog, sameCatalog, sameCatalogStructure } from "./sync/local-catalog";
 
 export type SyncProgress = Readonly<{ kind: "pull" | "push"; phase: string }> | null;
 
@@ -13,6 +14,7 @@ export default class CarminaGitSyncPlugin extends Plugin {
   private gitSync: GitSync | null = null;
   private syncInProgress: "pull" | "push" | null = null;
   private syncProgress: SyncProgress = null;
+  private localCatalogBusy = false;
   private progressListeners = new Set<(progress: SyncProgress) => void>();
 
   /** A live, non-persistent indicator for manual Pull/Push operations. */
@@ -57,6 +59,12 @@ export default class CarminaGitSyncPlugin extends Plugin {
       id: "adopt-github-canonical",
       name: "Adopt GitHub as canonical (destructive)",
       callback: () => void this.adoptGithubAsCanonical(),
+    });
+
+    this.addCommand({
+      id: "open-local-carmina-catalog",
+      name: "Open local Carmina catalog (device sorting)",
+      callback: () => void this.openLocalCatalog(),
     });
 
     this.addCommand({
@@ -177,6 +185,10 @@ export default class CarminaGitSyncPlugin extends Plugin {
       return;
     }
 
+    if (this.localCatalogBusy) {
+      if (showSuccessNotice) new Notice("Local catalog is being prepared. Try Pull again.");
+      return;
+    }
     if (this.syncInProgress) {
       if (showSuccessNotice) {
         new Notice(
@@ -247,6 +259,10 @@ export default class CarminaGitSyncPlugin extends Plugin {
       return;
     }
 
+    if (this.localCatalogBusy) {
+      new Notice("Local catalog is being prepared. Try Push again.");
+      return;
+    }
     if (this.syncInProgress) {
       new Notice(
         `Carmina Git Sync: ${this.syncInProgress === "pull" ? "Pull" : "Push"} is already running.`
@@ -272,6 +288,10 @@ export default class CarminaGitSyncPlugin extends Plugin {
   }
 
   async adoptGithubAsCanonical(): Promise<void> {
+    if (this.syncInProgress || this.localCatalogBusy) {
+      new Notice("Another Carmina operation is running.");
+      return;
+    }
     if (!this.gitSync) {
       new Notice("Carmina Git Sync: connect and apply repository settings first.");
       return;
@@ -285,12 +305,22 @@ export default class CarminaGitSyncPlugin extends Plugin {
     );
     if (!confirmed) return;
 
-    this.setStatus("pulling");
-    const result = await this.gitSync.adoptRemoteAsCanonical();
-    await this.finishOperation("pull", result, true);
+    this.syncInProgress = "pull";
+    try {
+      this.setStatus("pulling");
+      const result = await this.gitSync.adoptRemoteAsCanonical();
+      await this.finishOperation("pull", result, true);
+    } finally {
+      this.syncInProgress = null;
+    }
   }
 
   async applyRepositorySettings(): Promise<void> {
+    if (this.syncInProgress || this.localCatalogBusy) {
+      new Notice("Another Carmina operation is running.");
+      return;
+    }
+    this.syncInProgress = "pull";
     try {
       this.setStatus("connecting");
       const result = await this.connectConfiguredRepo();
@@ -302,6 +332,8 @@ export default class CarminaGitSyncPlugin extends Plugin {
       const message = error instanceof Error ? error.message : String(error);
       this.setStatus("error", message);
       new Notice(`Repository connection failed: ${message}`);
+    } finally {
+      this.syncInProgress = null;
     }
   }
 
@@ -351,6 +383,16 @@ export default class CarminaGitSyncPlugin extends Plugin {
     if (result.success) {
       if (kind === "pull" && !result.conflictPaths?.length) this.settings.lastPullTime = Date.now();
       if (kind === "push" && result.changed) this.settings.lastPushTime = Date.now();
+      if (!result.conflictPaths?.length && this.settings.localCatalogSource && this.isCarminaCatalogTarget()) {
+        try {
+          await this.refreshLocalCatalog(false);
+          this.settings.lastOperationLog.push("LOCAL CATALOG refreshed; device sort kept when applicable");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.settings.lastOperationLog.push("LOCAL CATALOG not refreshed: " + message);
+          new Notice("Git sync succeeded; local catalog not refreshed: " + message);
+        }
+      }
       await this.saveSettings();
       if (kind === "pull" && result.conflictPaths?.length) {
         // Background Pull must not silently mark an unresolved conflict as idle.
@@ -366,6 +408,87 @@ export default class CarminaGitSyncPlugin extends Plugin {
     this.setStatus("error", result.error ?? result.message);
     new Notice(`${result.message} ${result.error ?? ""}`.trim());
     showLogModal(this.app, "Carmina Git Sync", result.logs);
+  }
+
+  private isCarminaCatalogTarget(): boolean {
+    return this.settings.repoOwner.toLowerCase() === "timurspace" &&
+      this.settings.repoName.toLowerCase() === "carmina-et-sententiae" &&
+      this.settings.branch === "main";
+  }
+
+  /** Opt-in, and optionally migrate a sort-only edit from the original Base. */
+  async openLocalCatalog(): Promise<void> {
+    if (this.syncInProgress || this.localCatalogBusy) {
+      new Notice("Wait for the current Carmina operation to finish.");
+      return;
+    }
+    this.localCatalogBusy = true;
+    try {
+      const file = await this.refreshLocalCatalog(true);
+      if (file) await this.app.workspace.getLeaf(false).openFile(file);
+    } catch (error) {
+      new Notice("Local catalog: " + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      this.localCatalogBusy = false;
+    }
+  }
+
+  private async refreshLocalCatalog(interactive: boolean): Promise<TFile | null> {
+    if (!this.gitSync || !this.isCarminaCatalogTarget()) {
+      throw new Error("Connect and Pull Carmina main first.");
+    }
+    const snapshot = await this.gitSync.catalogSnapshot();
+    const canonical = parseYaml(snapshot.canonical);
+    const previous = this.settings.localCatalogSource ? parseYaml(this.settings.localCatalogSource) : null;
+    const vault = this.app.vault;
+    const found = vault.getAbstractFileByPath(LOCAL_CATALOG);
+    if ((found && !(found instanceof TFile)) || (!found && await vault.adapter.exists(LOCAL_CATALOG))) {
+      throw new Error("Reserved local catalog path exists, but is not a readable Bases file.");
+    }
+    let file = found instanceof TFile ? found : null;
+    const oldLocalText = file ? await vault.read(file) : null;
+    let local = oldLocalText === null ? null : parseYaml(oldLocalText);
+    let migrate = false;
+
+    if (interactive && !file && snapshot.working !== snapshot.canonical) {
+      if (snapshot.staged || !sameCatalogStructure(canonical, parseYaml(snapshot.working))) {
+        throw new Error("Original catalog has staged or structural changes. Resolve them first; no file was overwritten.");
+      }
+      let originalOpen = false;
+      this.app.workspace.iterateAllLeaves(leaf => {
+        if (leaf.view instanceof FileView && leaf.view.file?.path === CANONICAL_CATALOG) originalOpen = true;
+      });
+      if (originalOpen) throw new Error("Close the original Base tab before migrating its sorting, then run Open local Carmina catalog again.");
+      if (!window.confirm(
+        "Move the original catalog's local sorting to this device's catalog?\n\n" +
+        "Close the original Base before continuing. Its Git version will be restored only after the local copy is saved. " +
+        "No cards or structural changes will be touched."
+      )) return null;
+      local = parseYaml(snapshot.working);
+      migrate = true;
+    } else if (interactive && snapshot.working !== snapshot.canonical) {
+      new Notice("Original catalog has local edits. They are unchanged; use the local catalog for sorting.");
+    }
+
+    const plan = projectCatalog(canonical, migrate ? canonical : previous, local);
+    // Use the original YAML when no override is needed. Obsidian handles serialization otherwise.
+    const next = sameCatalog(canonical, plan.catalog) ? snapshot.canonical : stringifyYaml(plan.catalog);
+    await this.gitSync.ensureCatalogIgnored();
+    if (!file) {
+      file = await vault.create(LOCAL_CATALOG, next);
+    } else if (!sameCatalog(local, plan.catalog)) {
+      await vault.process(file, (current) => {
+        if (current !== oldLocalText) throw new Error("Local catalog changed during refresh; try again.");
+        return next;
+      });
+    }
+    this.settings.localCatalogSource = snapshot.canonical;
+    await this.saveSettings();
+    if (migrate) await this.gitSync.restoreMigratedCatalog(snapshot, next);
+    if (plan.droppedSorts.length) {
+      new Notice("Default sort restored in changed view(s): " + plan.droppedSorts.join(", "));
+    }
+    return file;
   }
 
   private isExcluded(filepath: string): boolean {
