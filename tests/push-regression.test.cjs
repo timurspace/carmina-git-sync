@@ -14,21 +14,28 @@ const git = require("isomorphic-git");
 const author = { name: "Offline test", email: "test@example.invalid" };
 const card = "01_Карточки/Тест/058 — Карточка.md";
 const index = "90_Индексы/Авторы.md";
+const canonicalBase = "90_Индексы/Каталог Carmina.base";
+const localBase = "90_Индексы/Каталог Carmina — локальный.base";
+const baseConfig = { filters: { and: ['file.inFolder("01_Карточки")'] }, formulas: { sample: "note.author" }, properties: { "note.author": { displayName: "Author" } }, views: [{ name: "All", type: "table", order: ["author", "title"], sort: [{ property: "author", direction: "ASC" }] }] };
+const asText = value => JSON.stringify(value, null, 2) + "\n";
+const copy = value => JSON.parse(JSON.stringify(value));
+const localSort = () => { const v = copy(baseConfig); v.views[0].sort = [{ property: "title", direction: "DESC" }]; return v; };
 const outside = ["PROJECT_RULES.md", "tools/validate_corpus.py", "schema/card.schema.json"];
 const originals = new Map([
   [card, "id: 058\noriginal card text\n"],
   [index, "# Authors\n"],
+  [canonicalBase, asText(baseConfig)],
   [outside[0], "# Rules\n"],
   [outside[1], "print('validator')\n"],
   [outside[2], '{"type":"object"}\n'],
 ]);
-let GitSync, buildPath, remotePushCount = 0;
+let GitSync, projectCatalog, sameCatalogStructure, sameCatalog, buildPath, remotePushCount = 0;
 const realPush = git.push;
 
 before(async () => {
   buildPath = path.join(process.cwd(), "node_modules", ".carmina-push-regression.cjs");
   await build({
-    entryPoints: ["src/sync/git-sync.ts"],
+    stdin: { contents: 'export { GitSync } from "./src/sync/git-sync"; export * from "./src/sync/local-catalog";', resolveDir: process.cwd(), loader: "ts" },
     outfile: buildPath,
     bundle: true, platform: "node", format: "cjs",
     external: ["isomorphic-git"], logLevel: "silent",
@@ -40,7 +47,7 @@ before(async () => {
       }));
     } }],
   });
-  ({ GitSync } = require(buildPath));
+  ({ GitSync, projectCatalog, sameCatalogStructure, sameCatalog } = require(buildPath));
   git.push = async (options) => {
     assert.equal(options.force, false);
     remotePushCount++;
@@ -85,7 +92,7 @@ function adapterFor(root) {
   };
 }
 
-async function fixture(t) {
+async function fixture(t, { profile = "carmina-mobile", carminaRepo = false } = {}) {
   const dir = await io.mkdtemp(path.join(os.tmpdir(), "carmina-offline-push-"));
   t.after(() => io.rm(dir, { force: true, recursive: true }));
   await git.init({ fs, dir, defaultBranch: "main" });
@@ -97,10 +104,10 @@ async function fixture(t) {
   }
   const baseline = await git.commit({ fs, dir, author, message: "isolated baseline" });
   // Absent on Android is NOT a canonical deletion.
-  for (const p of outside) await io.unlink(path.join(dir, p));
+  if (profile === "carmina-mobile") for (const p of outside) await io.unlink(path.join(dir, p));
   const sync = new GitSync(
     adapterFor(dir), dir, "FAKE-NOT-USED", "offline",
-    "test-owner", "test-repo", "main", () => false, "carmina-mobile"
+    carminaRepo ? "timurspace" : "test-owner", carminaRepo ? "carmina-et-sententiae" : "test-repo", "main", () => false, profile
   );
   sync.fetchRemote = async () => baseline;
   remotePushCount = 0;
@@ -434,4 +441,139 @@ test("unmaterialized mobile-excluded files alone do not produce a Push", async (
   assert.equal(result.changed, false);
   assert.equal(await git.resolveRef({ fs, dir, ref: "main" }), baseline);
   assert.equal(remotePushCount, 0);
+});
+
+
+test("Bases projection retains local sort and receives canonical filters/formulas and new views", () => {
+  const local = localSort();
+  local.views[0].order = ["note.author", "note.title"]; // Obsidian YAML normalization
+  assert.equal(sameCatalogStructure(baseConfig, local), true);
+  assert.equal(sameCatalog(baseConfig, local), false);
+  const remote = copy(baseConfig);
+  remote.formulas.sample = "note.title";
+  remote.filters.and.push('file.ext == "md"');
+  remote.views.push({ name: "New", type: "table", order: ["author"], sort: [{ property: "author", direction: "ASC" }] });
+  const out = projectCatalog(remote, baseConfig, local);
+  assert.deepEqual(out.catalog.formulas, remote.formulas);
+  assert.deepEqual(out.catalog.filters, remote.filters);
+  assert.deepEqual(out.catalog.views[0].sort, local.views[0].sort);
+  assert.deepEqual(out.catalog.views[1], remote.views[1]);
+  assert.deepEqual(out.droppedSorts, []);
+  assert.deepEqual(baseConfig.views[0].sort, [{ property: "author", direction: "ASC" }]);
+});
+
+test("unchanged local sort follows new canonical default; explicit removal is preserved", () => {
+  const remote = copy(baseConfig);
+  remote.views[0].sort = [{ property: "title", direction: "ASC" }];
+  assert.deepEqual(projectCatalog(remote, baseConfig, copy(baseConfig)).catalog.views[0].sort, remote.views[0].sort);
+  const local = copy(baseConfig);
+  delete local.views[0].sort;
+  assert.equal(projectCatalog(remote, baseConfig, local).catalog.views[0].sort, undefined);
+});
+
+test("structural local edits fail closed, including a changed filter or column order", () => {
+  for (const edit of [x => x.filters.and.push("false"), x => x.views[0].order.reverse(), x => x.formulas.sample = "changed"]) {
+    const local = localSort();
+    edit(local);
+    assert.throws(() => projectCatalog(baseConfig, baseConfig, local), /structural edits/);
+  }
+  const malformed = localSort();
+  malformed.views.push(copy(malformed.views[0]));
+  assert.throws(() => projectCatalog(baseConfig, baseConfig, malformed), /unique/);
+});
+
+test("removed view or sort property falls back to canonical without resurrecting a formula", () => {
+  const old = copy(baseConfig);
+  old.views[0].order.push("formula.sample");
+  const local = copy(old);
+  local.views[0].sort = [{ property: "formula.sample", direction: "DESC" }];
+  const next = copy(baseConfig);
+  delete next.formulas.sample;
+  const out = projectCatalog(next, old, local);
+  assert.deepEqual(out.catalog.views[0].sort, next.views[0].sort);
+  assert.deepEqual(out.droppedSorts, ["All"]);
+  next.views[0].name = "Renamed";
+  assert.deepEqual(projectCatalog(next, old, local).catalog, next);
+});
+
+for (const profile of ["carmina-mobile", "full"]) {
+  test(profile + " local catalog sort is ignored by status, Pull and Push", async t => {
+    const { dir, baseline, sync } = await fixture(t, { profile, carminaRepo: true });
+    const exclude = path.join(dir, ".git", "info", "exclude");
+    await io.mkdir(path.dirname(exclude), { recursive: true });
+    await io.writeFile(exclude, "# user rule\nkeep-me\n");
+    await sync.ensureCatalogIgnored();
+    await sync.ensureCatalogIgnored();
+    const actual = await io.readFile(exclude, "utf8");
+    assert.equal(actual, "# user rule\nkeep-me\n/" + localBase + "\n");
+    await io.writeFile(path.join(dir, localBase), asText(localSort()));
+    assert.deepEqual(await sync.changedPaths(), []);
+    const pull = await sync.pullCanonical("prompt");
+    assert.equal(pull.success, true, pull.error);
+    const noPush = await sync.pushLocalChanges("should not stage local sort");
+    assert.equal(noPush.success, true, noPush.error);
+    assert.equal(noPush.changed, false);
+    assert.equal(remotePushCount, 0);
+    const remote = copy(baseConfig);
+    remote.formulas.sample = "note.title";
+    const newTip = await remoteEditAhead(dir, baseline, sync, canonicalBase, asText(remote));
+    const update = await sync.pullCanonical("prompt");
+    assert.equal(update.success, true, update.error);
+    assert.equal(await git.resolveRef({fs,dir,ref:"main"}), newTip);
+    const snapshot = await sync.catalogSnapshot();
+    assert.equal(snapshot.canonical, asText(remote));
+    assert.equal(snapshot.working, asText(remote));
+    const stored = JSON.parse(await io.readFile(path.join(dir, localBase), "utf8"));
+    assert.deepEqual(stored, localSort());
+    const updated = projectCatalog(JSON.parse(snapshot.canonical), baseConfig, stored).catalog;
+    await io.writeFile(path.join(dir, localBase), asText(updated));
+    assert.deepEqual(updated.views[0].sort, localSort().views[0].sort);
+    assert.deepEqual(updated.formulas, remote.formulas);
+    assert.deepEqual(await sync.changedPaths(), []);
+    assert.equal((await git.listFiles({fs,dir})).includes(localBase), false);
+  });
+
+  test(profile + " Push refuses manually staged or outgoing local catalog", async t => {
+    const {dir, baseline, sync} = await fixture(t, {profile, carminaRepo:true});
+    await io.writeFile(path.join(dir, localBase), asText(localSort()));
+    // Simulate a legacy client or manual Git staging, before the ignore rule.
+    await git.add({fs,dir,filepath:localBase});
+    await io.appendFile(path.join(dir,card), "card edit\n");
+    const blocked = await sync.pushLocalChanges("must not commit");
+    assert.equal(blocked.success, false);
+    assert.equal(await git.resolveRef({fs,dir,ref:"main"}), baseline);
+    assert.equal(remotePushCount, 0);
+    // Even an existing local commit containing the reserved path cannot be pushed.
+    const outgoing = await git.commit({fs,dir,author,message:"manual invalid commit"});
+    assert.notEqual(outgoing, baseline);
+    const blockedAgain = await sync.pushLocalChanges("must not upload");
+    assert.equal(blockedAgain.success, false);
+    assert.equal(remotePushCount, 0);
+    await assert.rejects(() => sync.catalogSnapshot(), /tracked or staged/);
+  });
+}
+
+test("migration restores original bytes only after local copy saved; concurrent or staged edit is rejected", async t => {
+  const {dir, sync} = await fixture(t, {carminaRepo:true});
+  const originalPath = path.join(dir,canonicalBase);
+  await io.writeFile(originalPath, asText(localSort()));
+  const snapshot = await sync.catalogSnapshot();
+  assert.equal(snapshot.staged, false);
+  assert.equal(snapshot.working, asText(localSort()));
+  await sync.ensureCatalogIgnored();
+  await io.writeFile(path.join(dir,localBase), asText(localSort()));
+  const further = copy(baseConfig); further.views[0].sort[0].direction = "DESC";
+  await io.writeFile(originalPath, asText(further));
+  await assert.rejects(() => sync.restoreMigratedCatalog(snapshot, asText(localSort())), /changed during migration/);
+  assert.equal(await io.readFile(originalPath,"utf8"), asText(further));
+  await io.writeFile(originalPath, asText(localSort()));
+  await git.add({fs,dir,filepath:canonicalBase});
+  await assert.rejects(() => sync.restoreMigratedCatalog(snapshot, asText(localSort())), /changed during migration/);
+  assert.equal(await io.readFile(originalPath,"utf8"), asText(localSort()));
+  await git.resetIndex({fs,dir,filepath:canonicalBase,ref:"main"});
+  const fresh = await sync.catalogSnapshot();
+  await sync.restoreMigratedCatalog(fresh, asText(localSort()));
+  assert.equal(await io.readFile(originalPath,"utf8"), asText(baseConfig));
+  assert.deepEqual(JSON.parse(await io.readFile(path.join(dir,localBase),"utf8")), localSort());
+  assert.deepEqual(await sync.changedPaths(), []);
 });

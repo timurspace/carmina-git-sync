@@ -193,3 +193,7 @@ The Android settings page now exposes **Last sync log**. It records the most rec
 This is intended both for user verification and regression diagnosis: a Pull should be auditable without manually comparing the entire vault after each run.
 
 Concurrent Pull/Push requests are blocked while a sync operation is already in progress.
+
+## Device-only Bases projection
+
+The exact path `90_Индексы/Каталог Carmina — локальный.base` is reserved even though its parent folder is in the mobile profile. Both full and mobile profiles treat it as out of profile, so normal status/staging ignores it and existing pre-commit and outgoing Git-tree safety checks block manually staged/committed changes. The original `90_Индексы/Каталог Carmina.base` remains in profile. A device-local Git ignore rule protects native Git staging. See [Local Carmina catalog](../README.md#local-carmina-catalog-opt-in) for opt-in, migration and structural-edit handling.
