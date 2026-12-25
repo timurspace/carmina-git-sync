@@ -1166,20 +1166,38 @@ export class GitSync {
       throw new Error("Local catalog is available only for the Carmina canonical main branch.");
     }
     const head = await git.resolveRef({ fs: this.fs, dir: this.dir, ref: this.branch });
-    const [tracked, staged, rows, blob, working] = await Promise.all([
-      git.listFiles({ fs: this.fs, dir: this.dir, ref: head }),
-      git.listFiles({ fs: this.fs, dir: this.dir }),
-      git.statusMatrix({ fs: this.fs, dir: this.dir, ref: head, refresh: false, filepaths: [CANONICAL_CATALOG] }),
+    const [entries, blob, working] = await Promise.all([
+      git.walk({
+        fs: this.fs, dir: this.dir,
+        trees: [git.TREE({ ref: head }), git.STAGE()],
+        map: async (path, [committed, staged]) => {
+          if (path === "." || CANONICAL_CATALOG.startsWith(path + "/") ||
+              LOCAL_CATALOG.startsWith(path + "/")) return;
+          if (path === LOCAL_CATALOG) return { kind: "reserved", present: !!(committed || staged) };
+          if (path !== CANONICAL_CATALOG) return null;
+          const [headOid, stageOid, headMode, stageMode] = await Promise.all([
+            committed?.oid(), staged?.oid(), committed?.mode(), staged?.mode(),
+          ]);
+          return { kind: "canonical", headOid, stageOid, headMode, stageMode };
+        },
+      }),
       git.readBlob({ fs: this.fs, dir: this.dir, oid: head, filepath: CANONICAL_CATALOG }),
       this.fs.promises.readFile(this.workingPath(CANONICAL_CATALOG), "utf8"),
     ]);
-    const reserved = (p: string) => p === LOCAL_CATALOG || p.startsWith(LOCAL_CATALOG + "/");
-    if (tracked.some(reserved) || staged.some(reserved)) {
+    const rows = entries.filter(Boolean) as Array<{
+      kind: string; present?: boolean; headOid?: string; stageOid?: string;
+      headMode?: number; stageMode?: number;
+    }>;
+    if (rows.some(row => row.kind === "reserved" && row.present)) {
       throw new Error("Local catalog path is tracked or staged. No file was overwritten.");
     }
-    const row = rows.find(([p]) => p === CANONICAL_CATALOG);
-    if (!row || row[1] !== 1) throw new Error("Canonical catalog is not tracked at HEAD.");
-    return { head, canonical: Buffer.from(blob.blob).toString("utf8"), working: String(working), staged: row[3] !== 1 };
+    const row = rows.find(r => r.kind === "canonical");
+    if (!row?.headOid || (row.headMode !== 0o100644 && row.headMode !== 0o100755)) {
+      throw new Error("Canonical catalog is not a tracked regular file at HEAD.");
+    }
+    return { head, canonical: Buffer.from(blob.blob).toString("utf8"), working: String(working),
+      staged: row.stageOid !== row.headOid || row.stageMode !== row.headMode };
+
   }
 
   /** Exclude only the generated local path for native Git/GitHub Desktop too.

@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const io = fs.promises;
 const path = require("node:path");
 const os = require("node:os");
+const { execFileSync } = require("node:child_process");
 const { test, before, after } = require("node:test");
 const { build } = require("esbuild");
 const git = require("isomorphic-git");
@@ -507,6 +508,7 @@ for (const profile of ["carmina-mobile", "full"]) {
     const actual = await io.readFile(exclude, "utf8");
     assert.equal(actual, "# user rule\nkeep-me\n/" + localBase + "\n");
     await io.writeFile(path.join(dir, localBase), asText(localSort()));
+    execFileSync("git", ["-C", dir, "check-ignore", "--quiet", "--", localBase]);
     assert.deepEqual(await sync.changedPaths(), []);
     const pull = await sync.pullCanonical("prompt");
     assert.equal(pull.success, true, pull.error);
@@ -571,6 +573,13 @@ test("migration restores original bytes only after local copy saved; concurrent 
   await assert.rejects(() => sync.restoreMigratedCatalog(snapshot, asText(localSort())), /changed during migration/);
   assert.equal(await io.readFile(originalPath,"utf8"), asText(localSort()));
   await git.resetIndex({fs,dir,filepath:canonicalBase,ref:"main"});
+  // A mode-only staged change must also prevent migration.
+  const head = await git.resolveRef({fs,dir,ref:"main"});
+  const blob = await git.readBlob({fs,dir,oid:head,filepath:canonicalBase});
+  await git.updateIndex({fs,dir,filepath:canonicalBase,oid:blob.oid,mode:0o100755});
+  assert.equal((await sync.catalogSnapshot()).staged, true);
+  await assert.rejects(() => sync.restoreMigratedCatalog(snapshot, asText(localSort())), /changed during migration/);
+  await git.updateIndex({fs,dir,filepath:canonicalBase,oid:blob.oid,mode:0o100644});
   const fresh = await sync.catalogSnapshot();
   await sync.restoreMigratedCatalog(fresh, asText(localSort()));
   assert.equal(await io.readFile(originalPath,"utf8"), asText(baseConfig));
